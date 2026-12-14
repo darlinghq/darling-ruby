@@ -7,6 +7,8 @@ FW_VERSION_DIR	= $(FW_DIR)/Versions/$(VERSION)
 LOCAL_FW_RES_DIR = $(EXTRAS_DIR)/framework_resources
 SITEDIR		= /Library/Ruby/Site
 USRGEMDIR	= /Library/Ruby/Gems/$(VERSION0)
+TESTCONFDIR	= /AppleInternal/CoreOS/BATS/unit_tests
+TESTDIR		= /AppleInternal/Tests/ruby
 
 Project		= ruby
 UserType	= Developer
@@ -14,8 +16,29 @@ ToolType	= Commands
 GnuAfterInstall = post-install install-plist install-irbrc install-rails-placeholder
 GnuNoBuild	= YES
 
-# ruby_atomic.h
-Extra_CC_Flags = -DHAVE_GCC_ATOMIC_BUILTINS
+##
+# Determine our libressl path.  ruby unfortunately needs to run the built product
+# as part of the build, so we need to use a version of libressl that supports both
+# the build machine and the host machine.
+##
+
+BUILDER_VERSION := $(shell sw_vers -productVersion)
+BUILDER_MAJOR := $(shell echo $(BUILDER_VERSION) | cut -f1 -d.)
+BUILDER_MINOR := $(shell echo $(BUILDER_VERSION) | cut -f2 -d.)
+HOST_MAJOR := $(shell echo $(MACOSX_DEPLOYMENT_TARGET) | cut -f1 -d.)
+HOST_MINOR := $(shell echo $(MACOSX_DEPLOYMENT_TARGET) | cut -f2 -d.)
+HOST_NEWER := $(shell test $(HOST_MAJOR) -gt $(BUILDER_MAJOR) -o \( $(HOST_MAJOR) -eq $(BUILDER_MAJOR) -a $(HOST_MINOR) -gt $(BUILDER_MINOR) \) && echo "true")
+
+ifeq ($(HOST_NEWER),true)
+    SSL_PATH := /usr/local/libressl-by-deployment-target/$(BUILDER_VERSION)
+else
+    SSL_PATH := /usr/local/libressl-by-deployment-target/$(MACOSX_DEPLOYMENT_TARGET)
+endif
+
+# ruby_atomic.h + radar://108794024
+Extra_CC_Flags = -DHAVE_GCC_ATOMIC_BUILTINS -fno-typed-memory-operations -fno-typed-cxx-new-delete
+# <rdar://problem/64900188> ruby needs to switch to using the modern libffi closure API as the legacy API is not supported on arm64
+Extra_CC_Flags += -DUSE_FFI_CLOSURE_ALLOC
 # don't use xcrun as xcrun_log will break configure -- keep it like this for rbconfig.rb
 Extra_Configure_Environment =
 comma := ,
@@ -27,7 +50,7 @@ Extra_Configure_Flags  = \
 	--with-sitedir=$(SITEDIR) \
 	--enable-shared \
 	--with-arch=$(subst $(space),$(comma),$(RC_ARCHS)) \
-	--with-openssl-dir=$(SDKROOT)/usr/local/libressl \
+	--with-openssl-dir=$(SDKROOT)$(SSL_PATH) \
 	--with-out-ext=tk \
 	--disable-silent-rules \
 	ac_cv_func_getcontext=no \
@@ -37,6 +60,7 @@ Extra_Configure_Flags  = \
 	ac_cv_header_net_if_h=yes \
 	av_cv_header_ifaddrs_h=yes \
 	rb_cv_pri_prefix_long_long=ll \
+	rb_cv_stack_grow_dir_arm64e=-1 \
 	ac_cv_sizeof_struct_stat_st_size=SIZEOF_OFF_T \
 	ac_cv_sizeof_struct_stat_st_blocks=SIZEOF_INT64_T \
 	ac_cv_sizeof_struct_stat_st_ino=SIZEOF_UINT64_T
@@ -54,22 +78,11 @@ EXTRAS_DIR = $(SRCROOT)/extras
 
 # Automatic Extract & Patch
 AEP_Project    = $(Project)
-AEP_Version    = $(shell /usr/libexec/PlistBuddy -c 'Print :OpenSourceVersion' $(AEP_Project).plist)
-AEP_URL        = $(shell /usr/libexec/PlistBuddy -c 'Print :OpenSourceURL' $(AEP_Project).plist)
+AEP_Version    = $(shell /usr/libexec/PlistBuddy -c 'Print :0:OpenSourceVersion' $(AEP_Project).plist)
+AEP_URL        = $(shell /usr/libexec/PlistBuddy -c 'Print :0:OpenSourceURL' $(AEP_Project).plist)
 AEP_ProjVers   = $(AEP_Project)-$(AEP_Version)
-AEP_Filename   = $(shell basename $(AEP_URL))
+AEP_Filename   = $(shell basename $(AEP_URL) | cut -d. -f1,2,3)
 AEP_ExtractDir = $(AEP_ProjVers)
-AEP_Patches    = \
-	0001-Revert-Support-Universal-Binary-for-macOS.patch \
-	configure.diff \
-	tool_config.guess.diff \
-	tool_mkconfig.rb.diff \
-	common.mk.diff \
-	message_tracing_main.c.diff \
-	lib_rubygems_defaults.rb.diff \
-	getaddrinfo-test.diff \
-	empty_files_verifier.diff \
-	deprecate.diff
 
 MAJOR     = $(shell echo $(AEP_Version) | cut -d. -f1)
 MINOR     = $(shell echo $(AEP_Version) | cut -d. -f2)
@@ -90,7 +103,8 @@ $(ConfigStamp2): $(ConfigStamp)
 
 build:: configure
 	$(INSTALL_DIRECTORY) $(SYMROOT)
-	$(_v) $(MAKE) -C $(BuildDirectory) CC=$(shell xcrun -f clang) OBJCOPY=": noobjcopy" RUBY_CODESIGN="-"
+	$(SRCROOT)/scripts/fix-mtimes.sh $(SRCROOT)/ruby
+	$(_v) $(MAKE) -C $(BuildDirectory) CC=$(shell xcrun -f clang) OBJCOPY=": noobjcopy" RUBY_CODESIGN="-" ARCHFLAGS="$(foreach a,$(RC_ARCHS),-arch $(a))"
 
 post-install:
 	$(INSTALL_DIRECTORY) $(DSTROOT)$(FW_VERSION_DIR)/Resources
@@ -155,7 +169,15 @@ post-install:
 	$(INSTALL_DIRECTORY) $(DSTROOT)/$(USRGEMDIR)
 	find "$(OBJROOT)" -name "*.log" -print0 | while IFS= read -r -d $$'\0' mkmflog; do echo "Printing $$mkmflog"; cat "$$mkmflog"; done
 	darwinvers=`$(SRCROOT)/ruby/tool/config.guess | sed -e 's/.*-//' | sed -e 's/\..*//'`; if [ ! -e "$(DSTROOT)/$(FW_VERSION_DIR)/$(USRLIBDIR)/ruby/$(VERSION0)/universal-$${darwinvers}/socket.bundle" ]; then exit 1; fi
-
+	$(INSTALL_DIRECTORY) $(DSTROOT)/$(TESTCONFDIR)
+	$(INSTALL_FILE) $(SRCROOT)/tests/ruby.plist $(DSTROOT)/$(TESTCONFDIR)
+	plutil $(DSTROOT)/$(TESTCONFDIR)/ruby.plist
+	$(INSTALL_DIRECTORY) $(DSTROOT)/$(TESTDIR)
+	$(INSTALL_SCRIPT) $(SRCROOT)/tests/test_webrick.sh $(DSTROOT)/$(TESTDIR)
+	$(INSTALL_FILE) $(SRCROOT)/tests/test_rexml.rb $(DSTROOT)/$(TESTDIR)
+	$(INSTALL_FILE) $(SRCROOT)/tests/webrick_simple.rb $(DSTROOT)/$(TESTDIR)
+	# Our plist doubles as an REXML test input.
+	$(INSTALL_FILE) $(SRCROOT)/tests/ruby.plist $(DSTROOT)/$(TESTDIR)
 
 OSV = $(DSTROOT)/usr/local/OpenSourceVersions
 OSL = $(DSTROOT)/usr/local/OpenSourceLicenses
@@ -175,24 +197,3 @@ install-rails-placeholder:
 install-irbrc:
 	$(INSTALL_DIRECTORY) $(ETC_DIR)
 	$(INSTALL_FILE) $(EXTRAS_DIR)/irbrc $(ETC_DIR)/irbrc
-
-# Extract the source.
-install_source::
-	$(TAR) -C $(SRCROOT) -zxf $(SRCROOT)/$(AEP_Filename)
-	$(RM) $(SRCROOT)/$(AEP_Filename)
-	$(RMDIR) $(SRCROOT)/$(Project)
-	$(MV) $(SRCROOT)/$(AEP_ExtractDir) $(SRCROOT)/$(Project)
-	# Annotate the bison generated files
-	for f in $(SRCROOT)/$(Project)/parse.{c,h} $(SRCROOT)/$(Project)/ext/ripper/ripper.c; do \
-		ruby -i -pe '$$_ = $$_ + %(\n/* Apple Note: For the avoidance of doubt, Apple elects to distribute this file under the terms of the BSD license. */\n) if $$_ =~ /version 2.2 of Bison/' $$f && echo "Added BSD exception to $$f"; \
-	done
-	$(CP) $(SRCROOT)/extras/md5cc.{c,h} $(SRCROOT)/$(Project)/ext/digest/md5
-	$(CP) $(SRCROOT)/extras/sha1cc.{c,h} $(SRCROOT)/$(Project)/ext/digest/sha1
-	for patchfile in $(AEP_Patches); do \
-		patch --verbose -d $(SRCROOT)/$(Project) -p0 < $(SRCROOT)/patches/$$patchfile || exit 1; \
-	done
-	$(TOUCH) $(SRCROOT)/$(Project)/ext/win32ole/.document
-	$(RM) $(SRCROOT)/$(Project)/known_errors.inc
-	$(CP) $(SRCROOT)/known_errors.def $(SRCROOT)/$(Project)/defs/known_errors.def
-	# The LEGAL file incorrectly trips up the XBS license verifier.  It should just look at COPYING.
-	$(RM) $(SRCROOT)/$(Project)/LEGAL
