@@ -299,6 +299,8 @@ add_ruby_bundle(fiddle
 	ruby/ext/fiddle/handle.c
 	ruby/ext/fiddle/pointer.c
 )
+# As in Apple's Makefile: libffi's older closure API doesn't work on arm64
+target_compile_definitions(ruby_fiddle PRIVATE USE_FFI_CLOSURE_ALLOC=1)
 target_link_libraries(ruby_fiddle ffi)
 
 add_ruby_bundle(console ruby/ext/io/console/console.c)
